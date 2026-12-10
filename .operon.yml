@@ -1,0 +1,79 @@
+# loamkeep (loamkeep.1991computer.com) — draft `.operon.yml` for its move to Operon (OPE-114).
+# Port of loamkeep's scripts/deploy.sh and README.md's "Deployment" (read 2026-12-10). Loamkeep was
+# never on Woodpecker: it ships from the laptop with `./scripts/deploy.sh deploy`.
+# Copy to the root of aestheticsdata/loamkeep. Runbook: docs/cutover/runbook.md.
+#
+# loamkeep's default branch is `master`.
+#
+# Phase 1 (shadow): `dry_run: true`, and scripts/deploy.sh still ships. Phase 2: delete the
+# `dry_run` line; keep scripts/deploy.sh as the fallback (see the runbook: the symlink goes back to a
+# folder first).
+#
+# A `static` target (OPE-80) under `/var/www/loamkeep`: live `front` (nginx's root), releases
+# `front-releases`, twenty kept, the Zeus row `loamkeep / front`, reported with Zeus's own files, the
+# rollback file `/var/www/loamkeep/rollback-front.sh`. deploy.sh copies each release INTO `front/`
+# and keeps the previous one in `front.bak/`; the first real switch turns `front/` into the release
+# `front-releases/release-00000000-000000-before-operon` and `front` into a symlink. The release names
+# are already Operon's (`release-<YYYYMMDD-HHMMSS>-<branch>-<sha7>`), so the prune covers the old ones.
+#
+# The build is deploy.sh's: `tsc --noEmit`, `vite build --base=./`, then `dist/release.json` (release,
+# gitHash, gitBranch, builtAt) from what the build phase exports (OPE-109).
+#
+# Differences from scripts/deploy.sh, on purpose:
+# - The build runs on ks-b from the merged commit (git archive), not on the laptop from the working
+#   tree: the clean-tree guard holds by construction.
+# - The health check is a 200 from the home page. deploy.sh also looked for the `Loamkeep` marker in
+#   the HTML and fetched every JS/CSS asset it names; its build checks (dist/index.html present, the
+#   `./assets/` prefix in it) go too. A release that serves a broken page still answers.
+# - The Zeus commit range is measured from `deploy-logs/.last-front`, not
+#   `front-releases/.zeus-last-front`: the first report lists the last ten commits.
+# - `front.bak/` is no longer written; the rollback points `front` at `front-releases/.previous`.
+
+workflows:
+  # The fast checks: biome (lint and format), types and unit tests. No build and no Playwright (the
+  # e2e folder is the demo film only): the build on ks-b and the health check cover them.
+  ci:
+    when:
+      - event: pull_request
+    cancel_previous: true
+    steps:
+      - name: verify
+        image: node:24.11.1-bookworm-slim
+        commands:
+          - npm install -g pnpm@12.2.1 >/dev/null
+          - pnpm install --frozen-lockfile
+          - pnpm check
+          - pnpm typecheck
+          - pnpm test
+
+  deploy:
+    when:
+      - event: merge
+        branch: master
+    deploy:
+      target: static
+      app: loamkeep
+      # What `tsc --noEmit && vite build` reads: the page, src/ and the configs.
+      path:
+        - .operon.yml
+        - index.html
+        - src/**
+        - vite.config.ts
+        - tsconfig.json
+        - package.json
+        - pnpm-lock.yaml
+        - pnpm-workspace.yaml
+      health: { url: "https://loamkeep.1991computer.com/", status: 200, timeout_s: 15 }
+      layout:
+        live: front
+        releases: front-releases
+        output: dist
+        build: >-
+          pnpm exec tsc --noEmit && pnpm exec vite build --base=./ &&
+          node -e 'const e = process.env; require("fs").writeFileSync("dist/release.json", JSON.stringify({
+          release: e.OPERON_RELEASE, gitHash: e.OPERON_COMMIT_SHORT, gitBranch: e.OPERON_BRANCH.replace(/\//g, "-"),
+          builtAt: e.OPERON_RELEASE.split("-").slice(1, 3).join("-") }, null, 2) + "\n")'
+        keep: 20
+        zeus_ecosystem: /var/www/zeus/ecosystem.config.js
+        zeus_env: /var/www/zeus/nest-api/.env
+      dry_run: true
